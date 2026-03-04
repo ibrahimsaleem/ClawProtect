@@ -1,8 +1,27 @@
+<div align="center">
+
 # ClawProtect
 
-**Author:** Mohammad Ibrahim Saleem (He/Him)  
-AI Security Engineer @ AT&T | Researcher @ University of Houston  
+### Defense-in-Depth AI Security Stack for Agent Gateways
+
+[![Version](https://img.shields.io/badge/version-1.0.0-orange)](https://github.com/ibrahimsaleem/ClawProtect)
+[![Go](https://img.shields.io/badge/go-1.24%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![License](https://img.shields.io/badge/license-Apache%202.0-7CB342)](#license)
+[![OWASP](https://img.shields.io/badge/OWASP-LLM%20Top%2010-2E86C1)](https://owasp.org/www-project-top-10-for-large-language-model-applications/)
+[![Modules](https://img.shields.io/badge/modules-29-6A1B9A)](#whats-included)
+
+**Mohammad Ibrahim Saleem** · He/Him  
+AI Security Engineer @ AT&T · Researcher @ University of Houston  
 Houston, Texas, United States
+
+[Quickstart](#quickstart-docker) • [What’s Included](#whats-included) • [Architecture](#architecture) • [Installation](#installation-options) • [Deployment](#production-deployment) • [Configuration](#configuration) • [Testing](#testing) • [Paper](paper.tex)
+
+[Install Guide](docs/install-guide.md) • [Policy Language](docs/policy-language.md) • [Audit Log Format](docs/audit-log-format.md) • [WSL2 Notes](docs/wsl2-constraints.md) • [Test Summary](TEST_SUMMARY.md) • [Paper PDF](ClawProtect%20A%20Defense-in-Depth%20Security%20Stack%20for%20AI%20Agent%20Gateways.pdf)
+
+</div>
+
+---
 
 **Security proxy and defense-in-depth stack for AI agents.** ClawProtect sits in front of your AI gateway (for example [OpenClaw](https://github.com/openclaw/openclaw)) and inspects every request and response for prompt injection, PII leaks, secrets, vulnerabilities, and malware—before they reach the model or leave your network.
 
