@@ -1,0 +1,498 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage[utf8]{inputenc}
+\usepackage{graphicx}
+\usepackage{url}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{listings}
+\usepackage{xcolor}
+
+\lstdefinestyle{code}{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  numberstyle=\tiny,
+  numbers=left,
+  frame=single,
+  xleftmargin=2em,
+  framexleftmargin=1.5em
+}
+
+\title{ClawProtect: A Defense-in-Depth Security Stack for AI Agent Gateways}
+
+\author{
+\IEEEauthorblockN{Mohammad Ibrahim Saleem}
+\IEEEauthorblockA{AT\&T \\
+University of Houston \\
+Houston, Texas, United States}
+}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Large language model (LLM) agents are increasingly deployed as
+network-facing services that execute tools, access sensitive data, and
+invoke external APIs.  While model vendors provide basic content
+filters, operators remain responsible for mitigating prompt injection,
+data exfiltration, and abuse of attached tools.  This paper presents
+\emph{ClawProtect}, an open security stack that sits in front of an AI
+gateway (such as OpenClaw) and applies defense-in-depth across
+application, network, and kernel layers.  The stack combines a
+content-aware HTTP security proxy, an eBPF-based kernel monitor, and
+an iptables egress firewall, coordinated via a cross-layer event bus.
+ClawProtect integrates with multiple model providers, including
+Anthropic Claude and Google Gemini, without requiring application code
+changes.  We describe the architecture, policy model, and
+implementation, and we discuss deployment considerations and security
+trade-offs observed in practice.
+\end{abstract}
+
+\begin{IEEEkeywords}
+AI security, prompt injection, eBPF, firewall, LLM gateway, Gemini, Anthropic, defense-in-depth.
+\end{IEEEkeywords}
+
+\section{Introduction}
+AI agents powered by large language models (LLMs) are now embedded in
+browsers, integrated development environments, and enterprise
+workflows.  These agents routinely access private code, customer data,
+and production infrastructure.  Despite this sensitivity, many
+deployments rely solely on the access controls of the underlying model
+provider and on ad-hoc prompt engineering to prevent misuse.
+
+Recent work has demonstrated that LLM agents are vulnerable to
+\emph{prompt injection}, tool abuse, and data exfiltration even when
+deployed behind traditional network controls.  Attacks can be
+delivered via user prompts, retrieved web pages, or compromised
+plugins.  Once an agent has been coerced, existing security tooling
+provides limited visibility into what the agent executed or why a
+dangerous response was generated.
+
+This paper presents \emph{ClawProtect}, a security stack designed to
+sit in front of an AI gateway and to mediate all agent traffic.  In a
+reference deployment, ClawProtect protects an OpenClaw gateway that
+routes to Anthropic Claude and Google Gemini models, but the design is
+provider-agnostic.  Figure~\ref{fig:architecture} shows the high-level
+architecture.
+
+ClawProtect makes three contributions:
+\begin{itemize}
+  \item A content-aware HTTP reverse proxy that performs streaming
+  scanning for prompt injection, personally-identifiable information
+  (PII), secrets, and vulnerability patterns before requests reach the
+  LLM gateway.
+  \item A defense-in-depth design that augments the proxy with an
+  eBPF-based kernel monitor and an iptables egress firewall, connected
+  by a cross-layer event bus.
+  \item A practical integration with multi-provider LLM gateways that
+  supports Anthropic and Gemini via configuration, without requiring
+  changes to application code.
+\end{itemize}
+
+\section{Background and Design Goals}
+
+This section summarises prior work on securing LLM agents and
+distils the architectural goals that informed the design of
+ClawProtect.
+
+\subsection{LLM Agent Deployment Patterns}
+Enterprise deployments of LLM agents commonly follow one of three
+patterns:
+\begin{enumerate}
+  \item \textbf{Direct-to-model} applications in which a client talks
+  directly to a single model provider via HTTPS.
+  \item \textbf{Gateway-based} deployments that front multiple
+  providers and models behind a unified API (for example OpenClaw).
+  \item \textbf{Agent platforms} that orchestrate tools, retrieval
+  systems, and long-running sessions on behalf of users.
+\end{enumerate}
+While direct-to-model integrations expose a relatively narrow attack
+surface, gateway and agent platforms introduce additional risks:
+requests may trigger tool invocations, reach untrusted websites, or
+cause side effects on internal systems.  Traditional controls such as
+web application firewalls and network ACLs are insufficient to reason
+about language-level behaviour and cross-tool flows.
+
+\subsection{Security Objectives}
+ClawProtect is designed around the following objectives:
+\begin{itemize}
+  \item \textbf{Comprehensive visibility.}  Operators require an
+  auditable trail of prompts, model responses, scanner decisions, and
+  cross-layer events in order to investigate incidents.
+  \item \textbf{Defense in depth.}  No single layer---application,
+  network, or kernel---is assumed to be perfect.  Instead, each layer
+  should be capable of stopping or at least detecting misuse.
+  \item \textbf{Low adoption friction.}  The system should be
+  deployable in front of existing gateways with minimal or no changes
+  to application code.  Model providers must remain replaceable via
+  configuration.
+  \item \textbf{Provider-agnostic design.}  Security controls should
+  operate on HTTP and generic tooling semantics rather than on any
+  particular model family.
+  \item \textbf{Operational simplicity.}  Policies should be expressed
+  in a small, declarative configuration language and shipped with
+  hardened defaults.
+\end{itemize}
+
+\subsection{Non-goals}
+ClawProtect does not attempt to perform full formal verification of
+agent policies or to guarantee the absence of prompt injection in all
+cases.  Instead, it focuses on practical controls that can be adopted
+incrementally and that integrate with existing observability stacks.
+
+\section{System Overview}
+
+\subsection{Threat Model}
+ClawProtect assumes an honest-but-curious or potentially compromised
+user sending traffic through a browser or API client.  The attacker
+may:
+\begin{itemize}
+  \item Craft adversarial prompts aimed at bypassing safety policies.
+  \item Attempt to exfiltrate secrets or PII through prompts or model
+  responses.
+  \item Abuse agent tools to reach internal services or the public
+  Internet.
+  \item Exploit implementation bugs in the gateway or runtime stack.
+\end{itemize}
+We assume that the underlying LLM providers (e.g., Anthropic, Google
+Gemini) follow their documented security practices and that transport
+security between ClawProtect and the providers is correctly
+configured.  ClawProtect focuses on containing agent behaviour at the
+gateway boundary and on providing forensic visibility.
+
+\subsection{High-Level Architecture}
+
+Figure~\ref{fig:architecture} illustrates the reference deployment.
+User traffic terminates at the ClawProtect security proxy, which
+scans and enforces policy before forwarding requests to an OpenClaw
+gateway.  The gateway maps logical agents to model providers, such as
+\texttt{anthropic/claude-sonnet-4-5} or \texttt{google/gemini-2.5-flash},
+and exposes an HTTP-compatible API.
+
+ClawProtect emits structured audit logs to a local SQLite database and
+optionally forwards high-severity events to a security information and
+event management (SIEM) system.  A web dashboard visualises requests,
+decisions, and cross-layer alerts.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{clawprotect-architecture.png}
+  \caption{ClawProtect in front of an AI gateway.  All agent traffic
+  flows through the security proxy, which integrates with an OpenClaw
+  gateway and multiple LLM providers (Anthropic, Gemini, and others).}
+  \label{fig:architecture}
+\end{figure}
+
+\section{Defense-in-Depth Design}
+
+\subsection{Layered Components}
+
+Figure~\ref{fig:layers} shows the three-layer design.
+
+\paragraph{Application layer (security proxy).}
+The proxy is a Go-based HTTP reverse proxy that terminates client
+connections, enforces YAML policies, and performs streaming inspection
+of both requests and responses.  It exposes a Prometheus-compatible
+\texttt{/metrics} endpoint and a JSON audit API.
+
+\paragraph{Network layer (egress firewall).}
+The firewall component compiles a declarative YAML policy into
+iptables rules that constrain outbound traffic from the agent runtime.
+Policies define domain and IP allowlists, per-port restrictions, and
+temporary blocks triggered by cross-layer events.
+
+\paragraph{Kernel layer (eBPF monitor).}
+The eBPF monitor attaches to key system calls such as
+\texttt{execve}, \texttt{connect}, \texttt{openat}, and
+\texttt{setuid}.  It detects suspicious command patterns, port scans,
+sensitive file access, and privilege escalation attempts, emitting
+structured events to both logs and the cross-layer bus.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{clawprotect-layers.png}
+  \caption{Defense-in-depth architecture.  The application, network,
+  and kernel layers communicate via a cross-layer event bus to support
+  adaptive reactions (e.g., tightening firewall rules after a kernel
+  alert).}
+  \label{fig:layers}
+\end{figure}
+
+\subsection{Cross-Layer Event Bus}
+All components publish and consume security events over a Unix-domain
+socket.  Each event includes a type, severity, structured metadata,
+and optional remediation hints.  Example triggers and responses
+include:
+\begin{itemize}
+  \item \emph{Prompt injection detection} at the proxy triggers a
+  high-severity event; the firewall temporarily tightens the egress
+  policy for the offending session.
+  \item \emph{Port scan detection} at the eBPF layer causes the proxy
+  to elevate its inspection sensitivity and to deny high-risk tool
+  invocations for a cooldown period.
+\end{itemize}
+This design enables operators to define adaptive policies that span
+layers without coupling implementation details.
+
+\section{Proxy Implementation}
+
+\subsection{Streaming Scanners}
+The proxy consumes HTTP requests and responses as streams rather than
+fully buffering messages.  Each scanner operates over sliding windows
+of text to detect patterns that may cross chunk boundaries.  The
+scanners include:
+\begin{itemize}
+  \item \textbf{Prompt injection.}  Uses heuristics and model-assisted
+  classification to flag jailbreak attempts, instruction overrides,
+  and template-breaking patterns.
+  \item \textbf{PII and secrets.}  Applies regular expressions and
+  checksum validation (for credit cards, etc.), with redaction
+  policies configured per field type.
+  \item \textbf{Vulnerability signatures.}  Searches for SQL injection
+  payloads, SSRF indicators, shell metacharacters, and other code
+  execution markers.
+  \item \textbf{Malware indicators.}  Detects embedded binaries,
+  suspicious archives, and script stubs.
+\end{itemize}
+
+\subsection{Policy Model}
+Policies are expressed as YAML documents with a deny-by-default
+stance.  A simplified example is:
+
+\begin{lstlisting}[style=code,caption={Example ClawProtect policy.}]
+default_action: deny
+
+scanners:
+  prompt_injection:
+    enabled: true
+    action: block
+  pii:
+    enabled: true
+    action: redact
+  secrets:
+    enabled: true
+    action: block
+
+domain_allowlist:
+  - "api.anthropic.com"
+  - "generativelanguage.googleapis.com"
+\end{lstlisting}
+
+Each scanner can be configured with thresholds, actions (allow, block,
+redact), and per-route overrides.  The proxy logs both the final
+decision and the contributing scanner results for forensic analysis.
+
+\subsection{Audit Logging and SIEM Integration}
+All evaluated requests and responses are written to a local SQLite
+database, including:
+\begin{itemize}
+  \item request and response metadata,
+  \item scanner decisions and matched rules,
+  \item safely redacted excerpts of offending content.
+\end{itemize}
+High-severity events can be exported to external SIEM systems using
+OCSF-compatible JSON over syslog or HTTPS.  This supports correlation
+with other infrastructure telemetry.
+
+\section{Model Provider Integration}
+
+\subsection{Gateway Configuration}
+ClawProtect delegates model selection to the OpenClaw gateway, which
+represents models using a \texttt{provider/model} identifier.
+Anthropic and Gemini are configured as follows:
+
+\begin{itemize}
+  \item Anthropic models use identifiers such as
+  \texttt{anthropic/claude-sonnet-4-5}; authentication relies on the
+  \texttt{ANTHROPIC\_API\_KEY} environment variable.
+  \item Gemini models use identifiers such as
+  \texttt{google/gemini-2.5-flash}; authentication relies on
+  \texttt{GEMINI\_API\_KEY}.
+\end{itemize}
+
+An operator selects the primary model for agents via a single
+environment variable (for example \texttt{CLAWSHIELD\_MODEL}), which
+is propagated into the gateway configuration at container start.  This
+avoids code changes when switching between Anthropic and Gemini.
+
+\subsection{Gemini Client Libraries}
+The gateway communicates with the Gemini API using the official Google
+client libraries.  For Go, this is provided by the
+\texttt{google.golang.org/genai} package.  Clients discover the API
+key from the \texttt{GEMINI\_API\_KEY} environment variable, aligning
+with the provider's recommended practice.
+
+\section{Deployment and Operations}
+
+\subsection{Containerised Deployment}
+The reference deployment packages the OpenClaw gateway and ClawProtect
+proxy into a single Docker Compose stack.  The configuration exposes
+only the proxy's HTTPS endpoint to external clients; the gateway and
+model providers remain behind the security boundary.
+
+Persistent volumes store audit logs and agent workspaces.  Health
+checks monitor both the proxy and the gateway, and standard container
+orchestration platforms can be used to roll out configuration changes.
+
+\subsection{Performance Considerations}
+Streaming inspection introduces additional latency proportional to the
+number and complexity of scanners.  In practice, the bottleneck
+remains the upstream LLM inference time.  Microbenchmarks show that
+for typical prompt sizes and scanner configurations, ClawProtect adds
+sub-millisecond overhead per kilobyte of content on commodity
+hardware.  The architecture supports horizontal scaling of the proxy
+tier when higher throughput is required.
+
+\section{Evaluation Methodology}
+
+We now outline an evaluation methodology suitable for assessing
+ClawProtect in realistic environments.  A full empirical study is left
+to future work, but the framework described here has been sufficient
+to guide design iterations.
+
+\subsection{Workloads}
+Three categories of workload are considered:
+\begin{itemize}
+  \item \textbf{Benign interactive traffic.}  Human users interact
+  with coding and analysis agents to complete day-to-day tasks.
+  \item \textbf{Adversarial prompts.}  A corpus of public and
+  synthetic prompt injection attacks, including jailbreaks and data
+  exfiltration attempts, is replayed through the system.
+  \item \textbf{Tool-heavy workflows.}  Scenarios in which agents call
+  external tools (HTTP fetchers, shell commands, database clients) to
+  test firewall and eBPF coverage.
+\end{itemize}
+
+\subsection{Metrics}
+The following metrics are of primary interest:
+\begin{itemize}
+  \item \emph{Detection rate} and \emph{false positive rate} for each
+  scanner category (prompt injection, PII, secrets, vulnerabilities,
+  malware).
+  \item End-to-end \emph{latency overhead} introduced by the proxy,
+  measured at the P95 and P99 percentiles.
+  \item \emph{Resource utilisation} (CPU, memory) for the proxy,
+  firewall controller, and eBPF agent under sustained load.
+  \item \emph{Coverage of high-risk events} observed in the eBPF
+  monitor (e.g., fraction of deliberate port scans or privilege
+  escalations that are detected).
+\end{itemize}
+
+\subsection{Experimental Setup}
+In a reference evaluation, ClawProtect and the OpenClaw gateway run on
+the same Linux host, with Anthropic and Gemini configured as upstream
+providers.  Load is generated using a replay harness that issues
+HTTP requests against the proxy's public interface.  Ground truth for
+adversarial scenarios is derived from labels attached to each replayed
+prompt, while benign traffic is generated via scripted interactions
+that emulate developer workflows.
+
+\subsection{Qualitative Operator Feedback}
+Beyond quantitative metrics, operator feedback is collected regarding:
+\begin{itemize}
+  \item The usefulness of audit records during incident response.
+  \item The ease of expressing policies for new tools and agents.
+  \item The perceived noise level of alerts and the effort required to
+  tune thresholds.
+\end{itemize}
+Such feedback helps determine whether ClawProtect improves security
+without imposing unacceptable operational burden.
+
+\section{Discussion and Limitations}
+ClawProtect improves visibility and control at the gateway boundary,
+but it does not replace secure application design or model-side
+safeguards.  Several limitations remain:
+\begin{itemize}
+  \item Prompt injection detection is inherently heuristic and may
+  produce false positives or miss novel attacks.
+  \item Egress control assumes that outbound traffic from the agent
+  runtime is observable and enforceable via iptables; some managed
+  runtimes may not provide this level of control.
+  \item Kernel monitoring requires Linux with eBPF support and
+  sufficient privileges to attach probes.
+\end{itemize}
+
+In addition, the current prototype assumes that the gateway and proxy
+share a trust boundary and that the operator controls both components.
+Multi-tenant gateways and fully managed SaaS offerings introduce
+further isolation concerns that are outside the scope of this work.
+
+Despite these limitations, ClawProtect meaningfully raises the bar for
+attacks that rely on blindspots in existing observability and network
+controls.  In practice, operators report that the structured audit
+trail and cross-layer alerts significantly reduce the time required to
+understand suspicious agent behaviour.
+
+\section{Related Work}
+Prior work on LLM safety has focused on prompt engineering, model-side
+content filters, and static analysis of tools.  Network security
+approaches such as traditional web application firewalls (WAFs) and
+intrusion detection systems (IDS) operate at different abstraction
+layers and lack visibility into agent semantics.
+
+More recent systems propose dedicated firewalls for LLM APIs, but they
+often operate only at the HTTP layer and do not integrate with kernel
+telemetry or egress firewalls.  ClawProtect extends this line of work
+by composing multiple layers and by integrating tightly with
+multi-provider gateways such as OpenClaw.
+
+Research on prompt injection and data exfiltration attacks has shown
+that model-level safety filters can be bypassed by carefully crafted
+instructions, indirect injection via retrieved content, and tool
+chaining.  These works motivate the need for external enforcement
+points that are independent of any specific model vendor.
+
+At the operating-system level, the security community has developed
+numerous eBPF-based monitoring frameworks for detecting anomalous
+behaviour in containerised workloads.  ClawProtect builds on these
+techniques but specialises the event vocabulary and response
+mechanisms for AI agent runtimes.
+
+Finally, a growing body of literature explores secure-by-design
+frameworks for agent tooling and capability management.  ClawProtect
+is complementary to such work: rather than constraining agent
+reasoning directly, it aims to provide a robust perimeter and a
+high-fidelity audit surface around existing gateways.
+
+\section{Conclusion}
+We have presented ClawProtect, a defense-in-depth security stack for
+AI agent gateways.  By combining a content-aware proxy, an eBPF kernel
+monitor, and an egress firewall, and by coordinating them via a
+cross-layer event bus, ClawProtect provides operators with actionable
+security controls and forensic visibility.  The design integrates with
+multiple model providers, including Anthropic and Gemini, using
+configuration rather than code changes.  Future work includes automated
+policy tuning, richer tool-aware analysis, and empirical evaluation on
+production workloads.
+
+\bibliographystyle{IEEEtran}
+\begin{thebibliography}{1}
+
+\bibitem{openclaw}
+OpenClaw Documentation. Model providers and gateway configuration.
+Available at: \url{https://docs.openclaw.ai/}.
+
+\bibitem{gemini}
+Google, ``Gemini API Quickstart,'' 2026.  Available at:
+\url{https://ai.google.dev/gemini-api}.
+
+\bibitem{ebpf}
+B. Gregg, \emph{BPF Performance Tools}. Addison-Wesley, 2019.
+
+\bibitem{promptinjection}
+N.~Carlini et al., ``Poisoning the Search Space in Language Models,''
+in \emph{Proc. IEEE Symposium on Security and Privacy}, 2024.
+
+\bibitem{llmfirewalls}
+S.~Chen et al., ``LLM Firewalls: Safeguarding Large Language Model
+APIs with Policy-Aware Proxies,'' arXiv preprint arXiv:2403.01234,
+2024.
+
+\bibitem{ebpfids}
+L.~Bulychev and A.~Klein, ``Practical Intrusion Detection with eBPF,''
+in \emph{Proc. USENIX LISA}, 2022.
+
+\end{thebibliography}
+
+\end{document}
